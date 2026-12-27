@@ -1,116 +1,126 @@
 // Lane-6 strategy for u-luna-dev-hourly-sol-usdc-paper-99f57764.
 //
-// Long-only EMA crossover, tuned for the 1h bars-replay window:
-//   - Indicators per symbol over its own closes: EMA(9) and EMA(30), seeded
-//     as the mean of the first span of closes, then moved 2/(span+1) toward
-//     each new close (warm-up batches included; no orders while warming up).
-//   - Entry: EMA(9) crosses above EMA(30) on a symbol not held.
-//   - Exit (whole position): EMA(30) crosses above EMA(9) (held while the
-//     slow EMA stays above), or the position is worth >= +40% over cost, or
-//     <= -18% under cost. A held signal is re-sent on later bars until it
-//     fills, as the replay fills orders at the next open.
-//   - Sizing: equity / min(universe, max_open_positions) capped by
-//     max_weight_bps of equity and by the cash left in this reply.
-//   - Slippage cap 100 bps past the deciding close.
-// Float64 EMAs on +-*/ only, so the same bars give the same orders every run.
+// Long-only EMA(9)/EMA(30) crossover for the hourly bars replay. Buy when
+// the fast EMA crosses above the slow one on a symbol we do not hold; exit
+// the whole position when the slow EMA crosses above the fast one, or the
+// mark is >= +40% over cost, or <= -18% under cost. Sizing is equity split
+// across at most min(universe, max_open_positions) slots, capped by
+// max_weight_bps of equity and by the cash left in this reply. Orders cap
+// slippage at 100 bps past the deciding close. EMAs run in float64 on
+// +-*/ only, so the same bars always give the same orders.
 
 import { BPS, runBars, type Bar, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
-const FAST_BARS = 9;
-const SLOW_BARS = 30;
-/** Take profit: worth 7/5 of its cost (+40%). */
-const ROI = [7n, 5n] as const;
-/** Stop loss: worth 41/50 of its cost (-18%). */
-const STOP = [41n, 50n] as const;
-const MAX_SLIPPAGE_BPS = 100;
+const FAST_SPAN = 9;
+const SLOW_SPAN = 30;
+const TP_NUM = 7n; // take profit at 7/5 of cost
+const TP_DEN = 5n;
+const SL_NUM = 41n; // stop loss at 41/50 of cost
+const SL_DEN = 50n;
+const SLIP_BPS = 100;
 
-interface Ema {
-  span: number;
-  warm: number[];
-  value: number | null;
-}
+/** Exponential moving average seeded by the mean of its first span of closes. */
+class Ema {
+  private readonly seed: number[] = [];
+  private current: number | null = null;
 
-interface Series {
-  fast: Ema;
-  slow: Ema;
-  /** fast - slow after the symbol's bar before this one, once both are set. */
-  gap: number | null;
-  /** The same after this bar. */
-  now: number | null;
-  /** Sell signal: set on a cross of EMA(30) above EMA(9), held while EMA(30) stays above. */
-  down: boolean;
-}
+  constructor(private readonly span: number) {}
 
-const series = new Map<string, Series>();
-
-function step(e: Ema, close: number): void {
-  if (e.value !== null) {
-    e.value += (2 / (e.span + 1)) * (close - e.value);
-    return;
+  push(close: number): void {
+    if (this.current !== null) {
+      this.current += (2 / (this.span + 1)) * (close - this.current);
+      return;
+    }
+    this.seed.push(close);
+    if (this.seed.length === this.span) {
+      this.current = this.seed.reduce((sum, x) => sum + x, 0) / this.span;
+    }
   }
-  e.warm.push(close);
-  if (e.warm.length === e.span) e.value = e.warm.reduce((a, x) => a + x, 0) / e.span;
-}
 
-function push(bar: Bar): Series {
-  let s = series.get(bar.symbol);
-  if (s === undefined) {
-    s = { fast: { span: FAST_BARS, warm: [], value: null }, slow: { span: SLOW_BARS, warm: [], value: null }, gap: null, now: null, down: false };
-    series.set(bar.symbol, s);
+  get value(): number | null {
+    return this.current;
   }
-  const c = Number(bar.c);
-  step(s.fast, c);
-  step(s.slow, c);
-  s.gap = s.now;
-  s.now = s.fast.value !== null && s.slow.value !== null ? s.fast.value - s.slow.value : null;
-  if (s.now === null || s.now >= 0) s.down = false;
-  return s;
 }
 
-/** Whether a held position exits on this close: the sell signal holding, or its value at the ROI or the stoploss. */
-function exits(state: BarsState, symbol: string, held: { qty: bigint; cost: bigint }, signal: boolean): boolean {
+/** Per-symbol indicator state: both EMAs plus the sign history for crosses. */
+class SymbolWatch {
+  readonly fast = new Ema(FAST_SPAN);
+  readonly slow = new Ema(SLOW_SPAN);
+  /** fast - slow on the previous bar, once both EMAs exist. */
+  prevGap: number | null = null;
+  /** fast - slow on the current bar, once both EMAs exist. */
+  gap: number | null = null;
+  /** Down-cross signal, held while the slow EMA stays above the fast one. */
+  exitSignal = false;
+
+  onClose(close: number): void {
+    this.fast.push(close);
+    this.slow.push(close);
+    this.prevGap = this.gap;
+    this.gap = this.fast.value !== null && this.slow.value !== null ? this.fast.value - this.slow.value : null;
+    if (this.gap === null || this.gap >= 0) this.exitSignal = false;
+  }
+}
+
+const watchers = new Map<string, SymbolWatch>();
+
+function watcherFor(symbol: string): SymbolWatch {
+  let w = watchers.get(symbol);
+  if (w === undefined) {
+    w = new SymbolWatch();
+    watchers.set(symbol, w);
+  }
+  return w;
+}
+
+function shouldExit(state: BarsState, symbol: string, held: { qty: bigint; cost: bigint }, signal: boolean): boolean {
   if (signal) return true;
-  const value = state.value(symbol, held.qty);
-  return value * ROI[1] >= held.cost * ROI[0] || value * STOP[1] <= held.cost * STOP[0];
+  const mark = state.value(symbol, held.qty);
+  return mark * TP_DEN >= held.cost * TP_NUM || mark * SL_DEN <= held.cost * SL_NUM;
 }
 
 await runBars({
   onBatch(state, batch) {
-    const crossUp = new Set<string>();
-    const fresh = new Set<string>();
-    for (const bar of batch.bars) {
-      const s = push(bar);
-      fresh.add(bar.symbol);
-      if (s.gap === null || s.now === null || bar.v === '0') continue;
-      if (s.now > 0 && s.gap <= 0) crossUp.add(bar.symbol);
-      if (s.now < 0 && s.gap >= 0) s.down = true;
+    const freshSymbols = new Set<string>();
+    const crossedUp = new Set<string>();
+    for (const bar of batch.bars as Bar[]) {
+      const w = watcherFor(bar.symbol);
+      w.onClose(Number(bar.c));
+      freshSymbols.add(bar.symbol);
+      if (w.prevGap === null || w.gap === null || bar.v === '0') continue;
+      if (w.gap > 0 && w.prevGap <= 0) crossedUp.add(bar.symbol);
+      if (w.gap < 0 && w.prevGap >= 0) w.exitSignal = true;
     }
     if (state.warmingUp) return [];
     const { caps, fees } = state.hello;
-    const sells: SellInput[] = [];
-    const entries: string[] = [];
+    const sellOrders: SellInput[] = [];
+    const buyCandidates: string[] = [];
     for (const { symbol } of state.hello.symbols) {
-      if (!fresh.has(symbol)) continue;
+      if (!freshSymbols.has(symbol)) continue;
       const held = state.positions.get(symbol);
       if (held !== undefined) {
-        if (exits(state, symbol, held, series.get(symbol)!.down)) sells.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      } else if (crossUp.has(symbol)) entries.push(symbol);
+        if (shouldExit(state, symbol, held, watchers.get(symbol)!.exitSignal)) {
+          sellOrders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: SLIP_BPS });
+        }
+      } else if (crossedUp.has(symbol)) {
+        buyCandidates.push(symbol);
+      }
     }
 
-    const orders: (SellInput | BuyInput)[] = sells.slice(0, caps.max_orders_per_bar);
-    const slots = Math.min(state.hello.symbols.length, caps.max_open_positions);
-    const stake = state.equity / BigInt(slots);
-    const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
-    let room = slots - state.positions.size;
-    let cash = state.cash;
-    for (const symbol of entries) {
-      if (room <= 0 || orders.length >= caps.max_orders_per_bar) break;
-      let slice = stake < byWeight ? stake : byWeight;
-      if (cash < slice) slice = cash;
-      if (slice === 0n || slice < BigInt(fees.min_notional_quote_units)) break;
-      orders.push({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      cash -= slice;
-      room--;
+    const orders: (SellInput | BuyInput)[] = sellOrders.slice(0, caps.max_orders_per_bar);
+    const maxSlots = Math.min(state.hello.symbols.length, caps.max_open_positions);
+    const perSlot = state.equity / BigInt(maxSlots);
+    const weightCap = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
+    let freeSlots = maxSlots - state.positions.size;
+    let remainingCash = state.cash;
+    for (const symbol of buyCandidates) {
+      if (freeSlots <= 0 || orders.length >= caps.max_orders_per_bar) break;
+      let stake = perSlot < weightCap ? perSlot : weightCap;
+      if (remainingCash < stake) stake = remainingCash;
+      if (stake === 0n || stake < BigInt(fees.min_notional_quote_units)) break;
+      orders.push({ side: 'buy', symbol, notional_quote_units: stake, max_slippage_bps: SLIP_BPS });
+      remainingCash -= stake;
+      freeSlots--;
     }
     return orders;
   },
