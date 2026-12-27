@@ -6,23 +6,23 @@
 //     each new close (warm-up batches included; no orders while warming up).
 //   - Entry: EMA(9) crosses above EMA(30) on a symbol not held.
 //   - Exit (whole position): EMA(30) crosses above EMA(9) (held while the
-//     slow EMA stays above), or the position is worth >= +25% over cost, or
-//     <= -12% under cost. A held signal is re-sent on later bars until it
+//     slow EMA stays above), or the position is worth >= +40% over cost, or
+//     <= -18% under cost. A held signal is re-sent on later bars until it
 //     fills, as the replay fills orders at the next open.
 //   - Sizing: equity / min(universe, max_open_positions) capped by
 //     max_weight_bps of equity and by the cash left in this reply.
-//   - Slippage cap 150 bps past the deciding close.
+//   - Slippage cap 100 bps past the deciding close.
 // Float64 EMAs on +-*/ only, so the same bars give the same orders every run.
 
 import { BPS, runBars, type Bar, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
 const FAST_BARS = 9;
 const SLOW_BARS = 30;
-/** Take profit: worth 5/4 of its cost. */
-const ROI = [5n, 4n] as const;
-/** Stop loss: worth 22/25 of its cost (-12%). */
-const STOP = [22n, 25n] as const;
-const MAX_SLIPPAGE_BPS = 150;
+/** Take profit: worth 7/5 of its cost (+40%). */
+const ROI = [7n, 5n] as const;
+/** Stop loss: worth 41/50 of its cost (-18%). */
+const STOP = [41n, 50n] as const;
+const MAX_SLIPPAGE_BPS = 100;
 
 interface Ema {
   span: number;
