@@ -21,24 +21,27 @@ const SLIP_BPS = 100;
 
 /** Exponential moving average seeded by the mean of its first span of closes. */
 class Ema {
-  private readonly seed: number[] = [];
-  private current: number | null = null;
+  #seed: number[] = [];
+  #current: number | null = null;
+  #span: number;
 
-  constructor(private readonly span: number) {}
+  constructor(span: number) {
+    this.#span = span;
+  }
 
   push(close: number): void {
-    if (this.current !== null) {
-      this.current += (2 / (this.span + 1)) * (close - this.current);
+    if (this.#current !== null) {
+      this.#current += (2 / (this.#span + 1)) * (close - this.#current);
       return;
     }
-    this.seed.push(close);
-    if (this.seed.length === this.span) {
-      this.current = this.seed.reduce((sum, x) => sum + x, 0) / this.span;
+    this.#seed.push(close);
+    if (this.#seed.length === this.#span) {
+      this.#current = this.#seed.reduce((sum, x) => sum + x, 0) / this.#span;
     }
   }
 
   get value(): number | null {
-    return this.current;
+    return this.#current;
   }
 }
 
